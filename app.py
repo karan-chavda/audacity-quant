@@ -48,6 +48,15 @@ class H(BaseHTTPRequestHandler):
         key,s=self.auth()
         if not s: return self.send(401,{'error':'Sign in required'})
         if p=='/api/state': return self.send(200,{**E.snapshot(),'csrf':s['csrf']})
+        if p=='/api/decisions':
+            with E.lock: records=E.decision_rows(150)
+            return self.send(200,{'records':records,'retention':'Latest approximately 10000 distinct and execution events'})
+        if p=='/api/decisions/export':
+            with E.lock: records=E.decision_rows(10000)
+            return self.send(200,'\n'.join(json.dumps(x,allow_nan=False) for x in reversed(records)),'application/x-ndjson',extra={'Content-Disposition':'attachment; filename=decision-audit.jsonl'})
+        if p=='/api/trades/detail':
+            with E.lock: records=list(E.trades[:500]); position=dict(E.pos) if E.pos else None
+            return self.send(200,{'trades':records,'position':position,'note':'Entry and exit snapshots are captured from this release onward.'})
         if p=='/api/research':
             q=parse_qs(urlsplit(self.path).query)
             try:
