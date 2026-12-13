@@ -1,0 +1,274 @@
+"""Read-only market data + virtual ledger. No real order API exists here."""
+import datetime as dt, math, threading, time, json, sqlite3, os
+from zoneinfo import ZoneInfo
+import requests
+from intelligence import news, metrics
+IST=ZoneInfo('Asia/Kolkata')
+BASE='https://apiconnect.angelone.in'
+MASTER='https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json'
+INDEX='99926000'
+def now(): return dt.datetime.now(IST)
+def stamp(): return now().isoformat(timespec='seconds')
+def session_open(t): return t.weekday()<5 and dt.time(9,15)<=t.time()<dt.time(15,30)
+def parse_time(s):
+    if not s: return None
+    try:
+        if isinstance(s,(int,float)): return dt.datetime.fromtimestamp(s/1000 if s>1e12 else s,IST)
+        try: t=dt.datetime.fromisoformat(s)
+        except ValueError:
+            for f in ('%d-%b-%Y %H:%M:%S','%d-%m-%Y %H:%M:%S','%d %b %Y %H:%M:%S','%d/%m/%Y %H:%M:%S'):
+                try: t=dt.datetime.strptime(s,f); break
+                except ValueError: pass
+            else: return None
+        return t.replace(tzinfo=IST) if t.tzinfo is None else t.astimezone(IST)
+    except (TypeError,ValueError,OverflowError): return None
+def fresh(q,t=None):
+    t=t or now(); ts=parse_time(q.get('exchFeedTime') or q.get('exchangeFeedTime'))
+    return bool(ts and -5<=(t-ts).total_seconds()<=25 and ts.date()==t.date())
+def num(x):
+    v=float(x)
+    if not math.isfinite(v): raise ValueError('Nonfinite value')
+    return v
+def depth(q,side):
+    rows=(q.get('depth') or {}).get(side) or []
+    good=[]
+    for r in rows:
+        try:
+            p=num(r['price']); qty=int(r['quantity'])
+            if p>0 and qty>0: good.append((p,qty))
+        except (KeyError,TypeError,ValueError): continue
+    return sorted(good,reverse=side=='buy')
+def fill_price(q,side,qty):
+    # Full virtual fill only if the displayed book covers the quantity.
+    remaining=qty; total=0
+    for p,n in depth(q,side):
+        take=min(remaining,n); total+=take*p; remaining-=take
+        if not remaining: return round(total/qty,4)
+    return None
+class Broker:
+    def __init__(self): self.key=os.getenv('ANGEL_API_KEY',''); self.jwt=os.getenv('ANGEL_JWT',''); self.s=requests.Session(); self.s.trust_env=False; self.last_call=0
+    def configured(self): return bool(self.key and self.jwt)
+    def headers(self):
+        return {'Authorization':'Bearer '+self.jwt.removeprefix('Bearer '),'X-PrivateKey':self.key,'X-UserType':'USER','X-SourceID':'WEB','X-ClientLocalIP':os.getenv('ANGEL_LOCAL_IP','127.0.0.1'),'X-ClientPublicIP':os.getenv('ANGEL_PUBLIC_IP','127.0.0.1'),'X-MACAddress':os.getenv('ANGEL_MAC','00:00:00:00:00:00'),'Accept':'application/json','Content-Type':'application/json'}
+    def call(self,path,payload):
+        if not self.configured(): raise RuntimeError('SmartAPI credentials not configured')
+        # Conservative combined rate: no more than one request per second.
+        time.sleep(max(0,1.1-(time.monotonic()-self.last_call))); self.last_call=time.monotonic()
+        r=self.s.post(BASE+path,json=payload,headers=self.headers(),timeout=(5,10),allow_redirects=False)
+        if r.status_code!=200: raise RuntimeError('SmartAPI HTTP '+str(r.status_code))
+        obj=r.json()
+        if obj.get('status') is not True: raise RuntimeError('SmartAPI rejected request; check session and permissions')
+        return obj.get('data')
+    def quotes(self,tokens):
+        data=self.call('/rest/secure/angelbroking/market/v1/quote/',{'mode':'FULL','exchangeTokens':tokens})
+        return {str(q['symbolToken']):q for q in (data or {}).get('fetched',[])}
+    def candles(self):
+        t=now(); data=self.call('/rest/secure/angelbroking/historical/v1/getCandleData',{'exchange':'NSE','symboltoken':INDEX,'interval':'FIVE_MINUTE','fromdate':(t-dt.timedelta(days=12)).strftime('%Y-%m-%d 09:15'),'todate':t.strftime('%Y-%m-%d %H:%M')})
+        out={}
+        for x in data or []:
+            try:
+                z=parse_time(x[0]); o,h,l,c=map(num,x[1:5]);
+                if z and z+dt.timedelta(minutes=5)<=t and min(o,h,l,c)>0 and l<=min(o,c)<=max(o,c)<=h:
+                    out[z.isoformat()]=[z.isoformat(),o,h,l,c]
+            except (ValueError,TypeError,IndexError): continue
+        return sorted(out.values())
+    def greeks(self,expiry):
+        data=self.call('/rest/secure/angelbroking/marketData/v1/optionGreek',{'name':'NIFTY','expirydate':dt.date.fromisoformat(expiry).strftime('%d%b%Y').upper()})
+        out={}
+        for r in data or []:
+            try:
+                k=(float(r['strikePrice']),r['optionType']); out[k]={x:num(r[x]) for x in ('delta','gamma','theta','vega','impliedVolatility')}
+            except (TypeError,KeyError,ValueError): continue
+        return out
+    def instruments(self):
+        r=self.s.get(MASTER,timeout=(10,40),allow_redirects=False); r.raise_for_status(); result=[]
+        for x in r.json():
+            try:
+                if x['exch_seg']!='NFO' or x['name']!='NIFTY' or x['instrumenttype']!='OPTIDX': continue
+                e=dt.datetime.strptime(x['expiry'],'%d%b%Y').date(); typ=x['symbol'][-2:]; strike=num(x['strike'])/100; lot=int(x['lotsize'])
+                if typ in ('CE','PE') and e>now().date() and strike>0 and lot>0:
+                    result.append({'token':str(x['token']),'symbol':x['symbol'],'expiry':e.isoformat(),'type':typ,'strike':strike,'lot':lot})
+            except (KeyError,TypeError,ValueError): continue
+        if not result: raise RuntimeError('No eligible NIFTY instruments')
+        return result
+
+def ema(xs,n):
+    v=xs[0]; a=2/(n+1)
+    for x in xs[1:]: v=a*x+(1-a)*v
+    return v
+def features(rows):
+    if len(rows)<30: return None
+    c=[x[4] for x in rows]; changes=[b-a for a,b in zip(c[-15:-1],c[-14:])]; up=sum(max(x,0) for x in changes); down=sum(max(-x,0) for x in changes); rsi=100*up/(up+down) if up+down else 50
+    atr=sum(max(x[2]-x[3],abs(x[2]-p[4]),abs(x[3]-p[4])) for p,x in zip(rows[-15:-1],rows[-14:]))/14
+    if atr<=0: return None
+    fast=ema(c[-40:],9); slow=ema(c[-60:],21); hi=max(x[2] for x in rows[-7:-1]); lo=min(x[3] for x in rows[-7:-1]); last=c[-1]
+    return {'ema9':fast,'ema21':slow,'rsi':rsi,'atr':atr,'breakout_up':(last-hi)/atr,'breakout_down':(lo-last)/atr,'trend':(fast-slow)/atr,'momentum':(last-c[-4])/atr,'return5':last/c[-6]-1}
+def vector(f): return [f[k] for k in ('rsi','breakout_up','breakout_down','trend','momentum','return5')]
+def forecast(rows):
+    # Advisory only: train on past completed index candles, not on future data or options P&L.
+    try:
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.preprocessing import StandardScaler
+        from sklearn.pipeline import make_pipeline
+        X=[]; y=[]
+        for i in range(60,len(rows)-3):
+            if rows[i][0][:10]!=rows[i+3][0][:10]: continue
+            f=features(rows[max(0,i-80):i+1]);
+            if f: X.append(vector(f)); y.append(int(rows[i+3][4]>rows[i][4]))
+        cut=int(len(y)*.75)
+        if cut<80 or len(y)-cut<25 or len(set(y[:cut-3]))<2: return {'status':'Insufficient training history'}
+        model=make_pipeline(StandardScaler(),LogisticRegression(max_iter=500)); model.fit(X[:cut-3],y[:cut-3]); acc=float(model.score(X[cut:],y[cut:])); baseline=max(sum(y[cut:]),len(y)-cut-sum(y[cut:]))/(len(y)-cut)
+        f=features(rows); p=float(model.predict_proba([vector(f)])[0][1]); return {'status':'Experimental / advisory only','p_up':round(p*100,1),'accuracy':round(acc*100,1),'baseline':round(baseline*100,1),'samples':len(y),'horizon':'15 minutes','note':'Uncalibrated direction probability; not a trade win probability.'}
+    except Exception: return {'status':'Model unavailable'}
+DEFAULT={'capital':25000,'max_trade_pct':10,'daily_loss_pct':2,'stop_pct':15,'target_pct':25,'fee_per_side':35,'max_spread_pct':2,'max_trades':3,'require_news':0,'require_model':0,'require_greeks':0}
+class Engine:
+    def __init__(self,path='ledger.sqlite3',broker=None):
+        self.lock=threading.RLock(); self.broker=broker or Broker(); self.path=path; self.db=sqlite3.connect(path,check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT)'); self.db.commit(); self.cfg=DEFAULT.copy(); self.trades=[]; self.pos=None; self.logs=[]; self.auto=False; self.halted=False; self.pending=False; self.candles=[]; self.options=[]; self.contracts=[]; self.quotes={}; self.index=None; self.ind=None; self.model={'status':'Waiting for history'}; self.signal='NO TRADE'; self.reason='Connect Angel One'; self.status='Disconnected'; self.last_poll=None; self.last_candle=0; self.last_master=None; self.last_entry_bar=None; self.last_error_log=0; self.news={'status':'Waiting','items':[],'risk':False}; self.last_news=0; self.greeks={}; self.last_greeks=0; self.greeks_exp=None; self.greeks_status='Waiting'; self.db.execute('CREATE TABLE IF NOT EXISTS observations (time TEXT PRIMARY KEY, body TEXT)'); self.db.commit()
+        row=self.db.execute('SELECT body FROM state WHERE id=1').fetchone()
+        if row:
+            d=json.loads(row[0]); self.cfg.update(d['cfg']); self.trades=d['trades']; self.pos=d['pos']; self.logs=d['logs']; self.halted=d['halted']; self.pending=d.get('pending',False); self.last_entry_bar=d.get('last_entry_bar')
+        self.log('SYSTEM','Started in paused paper mode. No live order capability.')
+    def save(self):
+        d={k:getattr(self,k) for k in ('cfg','trades','pos','logs','halted','pending','last_entry_bar')}; self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)',(json.dumps(d,allow_nan=False),)); self.db.commit()
+    def log(self,kind,msg):
+        self.logs=([{'time':stamp(),'kind':kind,'message':msg}]+self.logs)[:1000]; self.save()
+    def realized(self,day=None): return sum(t['pnl'] for t in self.trades if day is None or t['exit_time'][:10]==day)
+    def mark(self):
+        if not self.pos: return None
+        q=self.quotes.get(self.pos['token'],{}); return fill_price(q,'buy',self.pos['qty']) if session_open(now()) and fresh(q) else None
+    def daily_pnl(self):
+        p=self.realized(now().date().isoformat()); m=self.mark()
+        if self.pos and m is not None: p+=(m-self.pos['entry'])*self.pos['qty']-self.pos['entry_fee']-self.cfg['fee_per_side']
+        return p
+    def gate(self):
+        if self.halted: return 'Emergency halt active'
+        if self.pending: return 'Exit pending'
+        if self.pos: return 'Position already open'
+        t=now();
+        if not session_open(t) or not dt.time(9,25)<=t.time()<dt.time(15,0): return 'Outside entry window (IST)'
+        if self.news.get('risk'): return 'Recent high-impact headline; new entries blocked'
+        if self.cfg['require_news'] and self.news.get('status')!='Provider connected': return 'Recent news feed required'
+        if self.status!='Live' or not self.index or not fresh(self.index): return 'Fresh authenticated index quote required'
+        if self.daily_pnl()<=-self.cfg['capital']*self.cfg['daily_loss_pct']/100: return 'Daily loss threshold reached'
+        if sum(x['entry_time'][:10]==t.date().isoformat() for x in self.trades)>=self.cfg['max_trades']: return 'Daily trade limit reached'
+        return None
+    def buy(self,token,manual=False):
+        err=self.gate();
+        if err: raise ValueError(err)
+        c=next((c for c in self.options if c['token']==token),None); q=self.quotes.get(token,{})
+        if not c or not fresh(q): raise ValueError('Contract quote is unavailable or stale')
+        greek=self.greeks.get((c['strike'],c['type'])) if self.greeks_exp==c['expiry'] and time.monotonic()-self.last_greeks<180 else None
+        if self.cfg['require_greeks'] and (not greek or not 0<greek['impliedVolatility'] or not .25<=abs(greek['delta'])<=.75): raise ValueError('Greek filter: fresh IV and absolute delta 0.25–0.75 required')
+        ask=depth(q,'sell'); bid=depth(q,'buy'); qty=c['lot']; p=fill_price(q,'sell',qty)
+        if not ask or not bid or p is None or ask[0][0]<bid[0][0]: raise ValueError('No valid executable book')
+        spread=(ask[0][0]-bid[0][0])/((ask[0][0]+bid[0][0])/2)*100
+        if spread>self.cfg['max_spread_pct']: raise ValueError('Spread exceeds configured limit')
+        fee=self.cfg['fee_per_side']; exposure=p*qty+2*fee; balance=self.cfg['capital']+self.realized()
+        remaining=self.cfg['capital']*self.cfg['daily_loss_pct']/100+self.daily_pnl()
+        if exposure>min(balance,self.cfg['capital']*self.cfg['max_trade_pct']/100,remaining): raise ValueError('Full premium at risk exceeds capital or remaining daily risk budget')
+        self.pos={**c,'entry':p,'qty':qty,'entry_fee':fee,'entry_time':stamp(),'stop':round(p*(1-self.cfg['stop_pct']/100),2),'target':round(p*(1+self.cfg['target_pct']/100),2),'source':'manual' if manual else 'auto','entry_reason':self.reason if not manual else 'Manual paper entry'}; self.last_entry_bar=self.candles[-1][0] if self.candles else None; self.log('ENTRY',f"Paper BUY {c['symbol']} x{qty} @ {p:.2f}")
+    def close(self,reason):
+        if not self.pos: self.pending=False; self.save(); return True
+        p=self.mark()
+        if p is None:
+            if not self.pending: self.pending=True; self.log('RISK','Exit requested; waiting for fresh executable bid depth')
+            return False
+        x=self.pos; pnl=round((p-x['entry'])*x['qty']-x['entry_fee']-self.cfg['fee_per_side'],2); self.trades.insert(0,{**x,'exit':p,'exit_time':stamp(),'exit_reason':reason,'pnl':pnl}); self.pos=None; self.pending=False; self.log('EXIT',f"Paper SELL {x['symbol']} @ {p:.2f}; P&L {pnl:.2f}; {reason}"); return True
+    def control(self,action,data):
+        with self.lock:
+            if action=='start':
+                if self.halted: raise ValueError('Clear emergency halt first')
+                self.auto=True; self.log('CONTROL','Automatic paper entries enabled')
+            elif action=='pause': self.auto=False; self.log('CONTROL','New automatic entries paused; exits remain monitored')
+            elif action=='kill': self.auto=False; self.halted=True; self.log('CONTROL','Emergency halt; exit requested'); self.close('Emergency halt')
+            elif action=='resume':
+                if self.pos or self.pending: raise ValueError('Resolve open position before clearing halt')
+                self.halted=False; self.auto=False; self.log('CONTROL','Halt cleared; engine remains paused')
+            elif action=='close': self.auto=False; self.close('Manual exit'); self.log('CONTROL','Manual exit requested; auto paused')
+            elif action=='buy': self.buy(str(data.get('token','')),True)
+            elif action=='settings':
+                if self.pos: raise ValueError('Close position before changing settings')
+                limits={'capital':(1000,1e7),'max_trade_pct':(.1,100),'daily_loss_pct':(.1,100),'stop_pct':(1,95),'target_pct':(1,300),'fee_per_side':(0,1000),'max_spread_pct':(.1,20),'max_trades':(1,30),'require_news':(0,1),'require_model':(0,1),'require_greeks':(0,1)}; new={}
+                for k,(lo,hi) in limits.items():
+                    v=num(data.get(k,self.cfg[k]));
+                    if not lo<=v<=hi or (k in ('max_trades','require_news','require_model','require_greeks') and int(v)!=v): raise ValueError('Invalid '+k)
+                    new[k]=v
+                if self.trades and new['capital']!=self.cfg['capital']: raise ValueError('Starting capital is locked after first trade')
+                self.auto=False; self.cfg=new; self.log('CONTROL','Risk settings saved; auto paused')
+            else: raise ValueError('Unknown control')
+    def run(self):
+        while True:
+            try: self.tick()
+            except Exception:
+                with self.lock:
+                    self.status='Feed unavailable'; self.reason='Data request failed; no new entries'; self.signal='NO TRADE'; self.quotes={}; self.index=None
+                    if time.monotonic()-self.last_error_log>60: self.log('FEED','Data request failed; check connection, JWT and broker access'); self.last_error_log=time.monotonic()
+            time.sleep(5)
+    def tick(self):
+        if time.monotonic()-self.last_news>180 or not self.last_news:
+            n=news()
+            with self.lock: self.news=n; self.last_news=time.monotonic()
+        if not self.broker.configured():
+            with self.lock: self.status='Not connected'; self.reason='Set Angel One API key and session JWT, then restart.'
+            return
+        t=now()
+        if not session_open(t):
+            with self.lock:
+                self.status='Market closed'; self.reason='Outside regular market hours; no fills'; self.signal='NO TRADE'; self.index=None; self.quotes={}
+                if self.pos and not self.pending: self.pending=True; self.log('RISK','Market closed with unresolved position; next fresh executable bid required')
+            return
+        if self.last_master!=t.date(): self.contracts=self.broker.instruments(); self.last_master=t.date()
+        if time.monotonic()-self.last_candle>45 or not self.candles:
+            rows=self.broker.candles(); f=features(rows); model=forecast(rows) if f else {'status':'Insufficient history'}
+            with self.lock: self.candles=rows; self.ind=f; self.model=model; self.last_candle=time.monotonic()
+        ix=self.broker.quotes({'NSE':[INDEX]}).get(INDEX,{})
+        if not fresh(ix):
+            with self.lock: self.status='Stale index feed'; self.index=None; self.quotes={}; self.reason='Exchange timestamp absent or stale'; self.signal='NO TRADE'
+            return
+        spot=num(ix['ltp']); exp=min(c['expiry'] for c in self.contracts); chosen=[]
+        if self.greeks_exp!=exp or time.monotonic()-self.last_greeks>120:
+            try: g=self.broker.greeks(exp); gs='Available' if g else 'Unavailable'
+            except Exception: g={}; gs='Unavailable'
+            with self.lock: self.greeks=g; self.greeks_status=gs; self.greeks_exp=exp; self.last_greeks=time.monotonic()
+            # Greeks calls can delay the earlier index quote: refresh if necessary.
+            if not fresh(ix): ix=self.broker.quotes({'NSE':[INDEX]}).get(INDEX,{})
+            if not fresh(ix): raise RuntimeError('Stale index')
+        for typ in ('CE','PE'):
+            chosen+=sorted([c for c in self.contracts if c['expiry']==exp and c['type']==typ],key=lambda c:abs(c['strike']-spot))[:5]
+        with self.lock: oldpos=self.pos.copy() if self.pos else None
+        tokens=list({c['token'] for c in chosen}|({oldpos['token']} if oldpos else set())); quotes=self.broker.quotes({'NFO':tokens})
+        with self.lock:
+            self.index=ix; self.quotes=quotes; self.options=chosen; self.status='Live' if fresh(ix) else 'Stale index feed'; self.last_poll=stamp(); self.signal='NO TRADE'
+            # Actual broker observations only; no synthetic prices are persisted.
+            self.db.execute('INSERT OR REPLACE INTO observations VALUES (?,?)',(self.last_poll,json.dumps({'index':ix,'options':chosen,'quotes':quotes,'greeks_status':self.greeks_status},allow_nan=False))); self.db.commit()
+            if self.pos:
+                m=self.mark()
+                if self.pending: self.close('Pending exit')
+                elif m is not None and (m<=self.pos['stop'] or m>=self.pos['target'] or now().time()>=dt.time(15,15) or self.daily_pnl()<=-self.cfg['capital']*self.cfg['daily_loss_pct']/100): self.close('Stop/target/time/daily-risk rule')
+                elif now().time()>=dt.time(15,15): self.close('End of day exit')
+            f=self.ind; last=parse_time(self.candles[-1][0]) if self.candles else None
+            if not f or not last or not 0<=(now()-(last+dt.timedelta(minutes=5))).total_seconds()<=420: self.reason='Waiting for recent completed candles'; return
+            if f['trend']>0.15 and f['breakout_up']>0 and 50<f['rsi']<78: self.signal='CE'
+            elif f['trend']<-.15 and f['breakout_down']>0 and 22<f['rsi']<50: self.signal='PE'
+            self.reason=f"EMA trend {f['trend']:+.2f} ATR; RSI {f['rsi']:.1f}; breakout {max(f['breakout_up'],f['breakout_down']):+.2f} ATR. Rule-based, unvalidated."
+            if self.auto and self.signal!='NO TRADE' and self.last_entry_bar!=self.candles[-1][0]:
+                gate=self.gate()
+                if self.cfg['require_model']:
+                    m=self.model; p=m.get('p_up'); aligned=p is not None and (p>=60 if self.signal=='CE' else p<=40)
+                    if not aligned or m.get('accuracy',0)<=m.get('baseline',100): self.reason+=' Experimental ML filter not aligned or held-out accuracy below baseline.'; return
+                if gate: self.reason+=' '+gate; return
+                # Rank by observed spread first, then distance to at-the-money.
+                def rank(c):
+                    q=quotes.get(c['token'],{}); a=depth(q,'sell'); b=depth(q,'buy'); return ((a[0][0]-b[0][0])/max(a[0][0],.01) if a and b and fresh(q) else float('inf'),abs(c['strike']-spot))
+                for c in sorted(chosen,key=rank):
+                    if c['type']!=self.signal: continue
+                    try: self.buy(c['token']); break
+                    except ValueError as e: self.reason+=' '+str(e); continue
+    def snapshot(self):
+        with self.lock:
+            pos=dict(self.pos) if self.pos else None; m=self.mark()
+            if pos: pos['mark']=m; pos['unrealized']=round((m-pos['entry'])*pos['qty']-pos['entry_fee']-self.cfg['fee_per_side'],2) if m is not None else None
+            opts=[]
+            for c in self.options:
+                q=self.quotes.get(c['token'],{}); b=depth(q,'buy'); a=depth(q,'sell'); opts.append({**c,'bid':b[0][0] if b else None,'ask':a[0][0] if a else None,'oi':q.get('opnInterest'),'volume':q.get('tradeVolume'),'ltp':q.get('ltp'),'greeks':self.greeks.get((c['strike'],c['type'])) if self.greeks_exp==c['expiry'] else None,'fresh':fresh(q) and self.status=='Live'})
+            return {'status':self.status,'auto':self.auto,'halted':self.halted,'pending':self.pending,'cfg':self.cfg,'trades':self.trades[:300],'logs':self.logs[:100],'position':pos,'options':opts,'index':self.index.get('ltp') if self.index else None,'index_time':self.index.get('exchFeedTime') if self.index else None,'last_poll':self.last_poll,'candles':self.candles[-100:],'ind':self.ind,'model':self.model,'signal':self.signal,'reason':self.reason,'realized':round(self.realized(),2),'daily_realized':round(self.realized(now().date().isoformat()),2),'cash':round(self.cfg['capital']+self.realized()-(pos['entry']*pos['qty']+pos['entry_fee'] if pos else 0),2),'server_time':stamp(),'news':self.news,'greeks_status':self.greeks_status,'metrics':metrics(self.trades,self.cfg['capital']),'observations':self.db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]}
