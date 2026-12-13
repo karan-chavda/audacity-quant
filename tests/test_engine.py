@@ -44,3 +44,21 @@ def test_news_veto(e):
 
 def test_missing_credentials(tmp_path,monkeypatch):
     monkeypatch.delenv('ANGEL_API_KEY',raising=False);monkeypatch.delenv('ANGEL_JWT',raising=False);a=engine.Engine(str(tmp_path/'none.sqlite3'));a.tick();assert a.status=='Not connected' and not a.snapshot()['candles']
+
+def test_standby_schedule():
+    assert engine.poll_delay(T,False)==60
+    assert engine.poll_delay(T,True)==5
+    assert engine.poll_delay(T,True,False,True)==20
+    assert engine.poll_delay(T,True,True,True)==5
+    assert engine.poll_delay(T.replace(hour=8),True)==60
+    assert engine.poll_delay(T.replace(hour=9,minute=14,second=55),True)==5
+    assert engine.poll_delay(T.replace(hour=16),True)==60
+    assert not engine.session_open(T.replace(day=25))
+
+def test_off_hours_never_requests_news(e,monkeypatch):
+    monkeypatch.setattr(engine,'now',lambda:T.replace(hour=20))
+    monkeypatch.setattr(e.broker,'configured',lambda:True)
+    def fail(): raise AssertionError('unexpected network request')
+    monkeypatch.setattr(engine,'news',fail)
+    e.tick()
+    assert e.status=='Market closed' and not e.quotes and e.index is None

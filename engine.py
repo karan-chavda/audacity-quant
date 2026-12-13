@@ -9,7 +9,16 @@ MASTER='https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMast
 INDEX='99926000'
 def now(): return dt.datetime.now(IST)
 def stamp(): return now().isoformat(timespec='seconds')
-def session_open(t): return t.weekday()<5 and dt.time(9,15)<=t.time()<dt.time(15,30)
+NSE_HOLIDAYS={'2026-12-25'}|{d.strip() for d in os.getenv('NSE_HOLIDAYS','').split(',') if d.strip()}
+def trading_day(t): return t.weekday()<5 and t.date().isoformat() not in NSE_HOLIDAYS
+def session_open(t): return trading_day(t) and dt.time(9,15)<=t.time()<dt.time(15,30)
+def poll_delay(t,configured,position=False,failed=False):
+    if not configured: return 60
+    if not session_open(t):
+        if trading_day(t) and t.time()<dt.time(9,15):
+            return max(1,min(60,(dt.datetime.combine(t.date(),dt.time(9,15),IST)-t).total_seconds()))
+        return 60
+    return 20 if failed and not position else 5
 def parse_time(s):
     if not s: return None
     try:
@@ -198,18 +207,18 @@ class Engine:
             else: raise ValueError('Unknown control')
     def run(self):
         while True:
+            failed=False
             try: self.tick()
             except Exception:
+                failed=True
                 with self.lock:
                     self.status='Feed unavailable'; self.reason='Data request failed; no new entries'; self.signal='NO TRADE'; self.quotes={}; self.index=None
                     if time.monotonic()-self.last_error_log>60: self.log('FEED','Data request failed; check connection, JWT and broker access'); self.last_error_log=time.monotonic()
-            time.sleep(5)
+            with self.lock: position=bool(self.pos)
+            time.sleep(poll_delay(now(),self.broker.configured(),position,failed))
     def tick(self):
-        if time.monotonic()-self.last_news>180 or not self.last_news:
-            n=news()
-            with self.lock: self.news=n; self.last_news=time.monotonic()
         if not self.broker.configured():
-            with self.lock: self.status='Not connected'; self.reason='Set Angel One API key and session JWT, then restart.'
+            with self.lock: self.status='Not connected'; self.reason='Set Angel One API key and session JWT, then restart.'; self.signal='NO TRADE'; self.index=None; self.quotes={}
             return
         t=now()
         if not session_open(t):
@@ -217,6 +226,9 @@ class Engine:
                 self.status='Market closed'; self.reason='Outside regular market hours; no fills'; self.signal='NO TRADE'; self.index=None; self.quotes={}
                 if self.pos and not self.pending: self.pending=True; self.log('RISK','Market closed with unresolved position; next fresh executable bid required')
             return
+        if time.monotonic()-self.last_news>180 or not self.last_news:
+            n=news()
+            with self.lock: self.news=n; self.last_news=time.monotonic()
         if self.last_master!=t.date(): self.contracts=self.broker.instruments(); self.last_master=t.date()
         if time.monotonic()-self.last_candle>45 or not self.candles:
             rows=self.broker.candles(); f=features(rows); model=forecast(rows) if f else {'status':'Insufficient history'}
@@ -271,4 +283,4 @@ class Engine:
             opts=[]
             for c in self.options:
                 q=self.quotes.get(c['token'],{}); b=depth(q,'buy'); a=depth(q,'sell'); opts.append({**c,'bid':b[0][0] if b else None,'ask':a[0][0] if a else None,'oi':q.get('opnInterest'),'volume':q.get('tradeVolume'),'ltp':q.get('ltp'),'greeks':self.greeks.get((c['strike'],c['type'])) if self.greeks_exp==c['expiry'] else None,'fresh':fresh(q) and self.status=='Live'})
-            return {'status':self.status,'auto':self.auto,'halted':self.halted,'pending':self.pending,'cfg':self.cfg,'trades':self.trades[:300],'logs':self.logs[:100],'position':pos,'options':opts,'index':self.index.get('ltp') if self.index else None,'index_time':self.index.get('exchFeedTime') if self.index else None,'last_poll':self.last_poll,'candles':self.candles[-100:],'ind':self.ind,'model':self.model,'signal':self.signal,'reason':self.reason,'realized':round(self.realized(),2),'daily_realized':round(self.realized(now().date().isoformat()),2),'cash':round(self.cfg['capital']+self.realized()-(pos['entry']*pos['qty']+pos['entry_fee'] if pos else 0),2),'server_time':stamp(),'news':self.news,'greeks_status':self.greeks_status,'metrics':metrics(self.trades,self.cfg['capital']),'observations':self.db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]}
+            return {'status':self.status,'market_session':'REGULAR SESSION' if session_open(now()) else 'STANDBY','poll_seconds':poll_delay(now(),self.broker.configured(),bool(self.pos)),'auto':self.auto,'halted':self.halted,'pending':self.pending,'cfg':self.cfg,'trades':self.trades[:300],'logs':self.logs[:100],'position':pos,'options':opts,'index':self.index.get('ltp') if self.index else None,'index_time':self.index.get('exchFeedTime') if self.index else None,'last_poll':self.last_poll,'candles':self.candles[-100:],'ind':self.ind,'model':self.model,'signal':self.signal,'reason':self.reason,'realized':round(self.realized(),2),'daily_realized':round(self.realized(now().date().isoformat()),2),'cash':round(self.cfg['capital']+self.realized()-(pos['entry']*pos['qty']+pos['entry_fee'] if pos else 0),2),'server_time':stamp(),'news':self.news,'greeks_status':self.greeks_status,'metrics':metrics(self.trades,self.cfg['capital']),'observations':self.db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]}
