@@ -1,10 +1,11 @@
 """Private, single-user paper trading terminal. Cloud access requires explicit HTTPS mode."""
 import os, secrets, hashlib, hmac, json, csv, io, threading, time, pathlib, ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 from dotenv import load_dotenv
 load_dotenv()
 from engine import Engine
+from research import index_backtest, macro
 ROOT=pathlib.Path(__file__).resolve().parent
 PORT=int(os.getenv('PORT','8765')); PASSWORD=os.getenv('APP_PASSWORD',''); SECURE=os.getenv('SECURE_COOKIE','0')=='1'; HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
 CLOUD=os.getenv('AQ_CLOUD','0')=='1'
@@ -42,11 +43,22 @@ class H(BaseHTTPRequestHandler):
         if self.path=='/healthz': return self.send(200,{'status':'ok','mode':'paper-only'})
         if not self.valid(): return self.send(403,{'error':'Invalid host'})
         p=urlsplit(self.path).path
-        files={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
-        if p in files: return self.send(200,(ROOT/'static'/files[p]).read_bytes(),{'/':'text/html; charset=utf-8','/app.js':'text/javascript; charset=utf-8','/style.css':'text/css; charset=utf-8'}[p])
+        files={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/institutional.js':'institutional.js','/institutional.css':'institutional.css'}
+        if p in files: return self.send(200,(ROOT/'static'/files[p]).read_bytes(),{'/':'text/html; charset=utf-8','/app.js':'text/javascript; charset=utf-8','/style.css':'text/css; charset=utf-8','/institutional.js':'text/javascript; charset=utf-8','/institutional.css':'text/css; charset=utf-8'}[p])
         key,s=self.auth()
         if not s: return self.send(401,{'error':'Sign in required'})
         if p=='/api/state': return self.send(200,{**E.snapshot(),'csrf':s['csrf']})
+        if p=='/api/research':
+            q=parse_qs(urlsplit(self.path).query)
+            try:
+                cost=float(q.get('cost',['5'])[0]); hold=int(q.get('hold',['3'])[0]); strategy=q.get('strategy',['breakout'])[0]
+                with E.lock: candles=list(E.candles)
+                return self.send(200,index_backtest(candles,cost,hold,strategy))
+            except (ValueError,TypeError,OverflowError): return self.send(400,{'error':'Invalid research parameters'})
+        if p=='/api/macro':
+            q=parse_qs(urlsplit(self.path).query)
+            try: return self.send(200,macro(q.get('country',['IND'])[0],q.get('indicator',['growth'])[0]))
+            except ValueError: return self.send(400,{'error':'Unsupported macro series'})
         if p=='/api/export':
             with E.lock: rows=list(E.trades)
             f=io.StringIO(); cols=['symbol','expiry','type','qty','entry','entry_time','exit','exit_time','pnl','source','entry_reason','exit_reason']; w=csv.DictWriter(f,fieldnames=cols,extrasaction='ignore'); w.writeheader(); w.writerows(rows); return self.send(200,f.getvalue(),'text/csv',extra={'Content-Disposition':'attachment; filename=paper-trades.csv'})

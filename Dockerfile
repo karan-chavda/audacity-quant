@@ -4,7 +4,8 @@ WORKDIR /app
 RUN groupadd --gid 10001 audacity && useradd --uid 10001 --gid 10001 --no-create-home audacity
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py engine.py intelligence.py ./
+COPY app.py engine.py intelligence.py research.py ./
+RUN python -m py_compile app.py engine.py intelligence.py research.py && python -c "from research import index_backtest; assert index_backtest([])['count']==0; assert index_backtest([])['return_pct'] is None"
 COPY static ./static
 COPY docker-start.sh /usr/local/bin/audacity-start
 RUN chmod 755 /usr/local/bin/audacity-start
