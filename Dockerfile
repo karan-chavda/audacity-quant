@@ -6,6 +6,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py engine.py intelligence.py research.py ./
 RUN python -m py_compile app.py engine.py intelligence.py research.py && python -c "from research import index_backtest; assert index_backtest([])['count']==0; assert index_backtest([])['return_pct'] is None"
+COPY tests/test_upstox_adapter.py ./test_upstox_adapter.py
+RUN python -m unittest test_upstox_adapter
 COPY static ./static
 COPY docker-start.sh /usr/local/bin/audacity-start
 RUN chmod 755 /usr/local/bin/audacity-start

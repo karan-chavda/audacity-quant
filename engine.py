@@ -101,6 +101,95 @@ class Broker:
         if not result: raise RuntimeError('No eligible NIFTY instruments')
         return result
 
+class UpstoxBroker:
+    """Read-only Upstox Analytics Token adapter. Only allowlisted GET routes."""
+    name='Upstox'
+    underlying='NSE_INDEX|Nifty 50'
+    def __init__(self):
+        self.token=os.getenv('UPSTOX_ANALYTICS_TOKEN','').strip().removeprefix('Bearer ')
+        self.s=requests.Session(); self.s.trust_env=False; self.last_call=0; self.last_error=None
+        self.verified=set(); self.history=[]; self.history_date=None
+    def configured(self): return bool(self.token)
+    def call(self,path,params=None,label='market data'):
+        if not self.configured(): raise RuntimeError('Upstox analytics token missing')
+        allowed=('/v2/market-quote/quotes','/v2/option/contract','/v2/option/chain')
+        if path not in allowed and not path.startswith('/v3/historical-candle/'): raise RuntimeError('Read-only route denied')
+        time.sleep(max(0,1.1-(time.monotonic()-self.last_call))); self.last_call=time.monotonic()
+        self.last_error=None
+        try:
+            r=self.s.get('https://api.upstox.com'+path,params=params,headers={'Authorization':'Bearer '+self.token,'Accept':'application/json'},timeout=(5,12),allow_redirects=False)
+            if r.status_code!=200:
+                self.last_error=f'Upstox {label} HTTP {r.status_code}'
+                raise RuntimeError(self.last_error)
+            obj=r.json()
+            if obj.get('status')!='success':
+                self.last_error=f'Upstox {label} rejected request'; raise RuntimeError(self.last_error)
+            if label not in self.verified:
+                self.verified.add(label); print('UPSTOX | authenticated '+label+' request succeeded',flush=True)
+            return obj.get('data')
+        except Exception:
+            if not self.last_error: self.last_error=f'Upstox {label} unavailable'
+            raise RuntimeError(self.last_error) from None
+    @staticmethod
+    def normalized_quote(q):
+        # V2 full quote timestamp is documented as feed-update time; never use local request time.
+        raw=q.get('timestamp')
+        if isinstance(raw,str) and raw.isdigit(): raw=int(raw)
+        t=parse_time(raw)
+        if not t: return None
+        try:
+            price=num(q['last_price'])
+            if price<=0: return None
+        except (KeyError,TypeError,ValueError): return None
+        return {'exchFeedTime':t.isoformat(),'ltp':price,'depth':q.get('depth') or {},'opnInterest':q.get('oi'),'tradeVolume':q.get('volume'),'last_trade_time':q.get('last_trade_time'),'ohlc':q.get('ohlc'),'net_change':q.get('net_change'),'provider':'Upstox','instrument_key':q.get('instrument_token')}
+    def quotes(self,tokens):
+        ids={INDEX:self.underlying} if INDEX in tokens.get('NSE',[]) else {}
+        ids.update({k:k for k in tokens.get('NFO',[]) if k.startswith('NSE_FO|')})
+        if not ids: return {}
+        data=self.call('/v2/market-quote/quotes',{'instrument_key':','.join(ids.values())},'full quote')
+        reverse={v:k for k,v in ids.items()}; result={}
+        for q in (data or {}).values():
+            k=reverse.get(q.get('instrument_token')); n=self.normalized_quote(q)
+            if k and n: result[k]=n
+        return result
+    def instruments(self):
+        data=self.call('/v2/option/contract',{'instrument_key':self.underlying},'option contracts')
+        out=[]
+        for r in data or []:
+            try:
+                expiry=dt.date.fromisoformat(r['expiry']); typ=r['instrument_type']; lot=int(r['lot_size']); strike=num(r['strike_price']); key=r['instrument_key']
+                if r.get('underlying_key')!=self.underlying or not key.startswith('NSE_FO|') or typ not in ('CE','PE') or expiry<=now().date() or lot<=0 or strike<=0: continue
+                out.append({'token':key,'symbol':r['trading_symbol'],'expiry':expiry.isoformat(),'type':typ,'strike':strike,'lot':lot})
+            except (ValueError,KeyError,TypeError): continue
+        if not out: self.last_error='Upstox returned no eligible contracts'; raise RuntimeError(self.last_error)
+        return out
+    def candles(self):
+        from urllib.parse import quote
+        t=now(); key=quote(self.underlying,safe=''); prefix='/v3/historical-candle/'
+        if self.history_date!=t.date():
+            d=self.call(prefix+key+'/minutes/5/'+(t.date()-dt.timedelta(days=1)).isoformat()+'/'+(t.date()-dt.timedelta(days=12)).isoformat(),label='historical candles')
+            self.history=(d or {}).get('candles',[]); self.history_date=t.date()
+        d=self.call(prefix+'intraday/'+key+'/minutes/5',label='intraday candles')
+        out={}
+        for x in self.history+((d or {}).get('candles') or []):
+            try:
+                z=parse_time(x[0]); o,h,l,c=map(num,x[1:5])
+                if z and session_open(z) and z+dt.timedelta(minutes=5)<=t and min(o,h,l,c)>0 and l<=min(o,c)<=max(o,c)<=h:
+                    out[z.isoformat()]=[z.isoformat(),o,h,l,c]
+            except (ValueError,TypeError,IndexError): continue
+        return sorted(out.values())
+    def greeks(self,expiry):
+        data=self.call('/v2/option/chain',{'instrument_key':self.underlying,'expiry_date':expiry},'option chain')
+        out={}
+        for r in data or []:
+            for typ,field in [('CE','call_options'),('PE','put_options')]:
+                try:
+                    g=r[field]['option_greeks']; k=(num(r['strike_price']),typ)
+                    if r.get('expiry')!=expiry: continue
+                    out[k]={**{x:num(g[x]) for x in ('delta','gamma','theta','vega')},'impliedVolatility':num(g['iv'])}
+                except (TypeError,KeyError,ValueError): continue
+        return out
+
 def ema(xs,n):
     v=xs[0]; a=2/(n+1)
     for x in xs[1:]: v=a*x+(1-a)*v
@@ -132,7 +221,7 @@ def forecast(rows):
 DEFAULT={'capital':25000,'max_trade_pct':10,'daily_loss_pct':2,'stop_pct':15,'target_pct':25,'fee_per_side':35,'max_spread_pct':2,'max_trades':3,'require_news':0,'require_model':0,'require_greeks':0}
 class Engine:
     def __init__(self,path='ledger.sqlite3',broker=None):
-        self.lock=threading.RLock(); self.broker=broker or Broker(); self.path=path; self.db=sqlite3.connect(path,check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT)'); self.db.commit(); self.cfg=DEFAULT.copy(); self.trades=[]; self.pos=None; self.logs=[]; self.auto=False; self.halted=False; self.pending=False; self.candles=[]; self.options=[]; self.contracts=[]; self.quotes={}; self.index=None; self.ind=None; self.model={'status':'Waiting for history'}; self.signal='NO TRADE'; self.reason='Connect Angel One'; self.status='Disconnected'; self.last_poll=None; self.last_candle=0; self.last_master=None; self.last_entry_bar=None; self.last_error_log=0; self.news={'status':'Waiting','items':[],'risk':False}; self.last_news=0; self.greeks={}; self.last_greeks=0; self.greeks_exp=None; self.greeks_status='Waiting'; self.db.execute('CREATE TABLE IF NOT EXISTS observations (time TEXT PRIMARY KEY, body TEXT)'); self.db.commit()
+        self.lock=threading.RLock(); self.broker=broker or (UpstoxBroker() if os.getenv('UPSTOX_ANALYTICS_TOKEN','').strip() else Broker()); self.path=path; self.db=sqlite3.connect(path,check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT)'); self.db.commit(); self.cfg=DEFAULT.copy(); self.trades=[]; self.pos=None; self.logs=[]; self.auto=False; self.halted=False; self.pending=False; self.candles=[]; self.options=[]; self.contracts=[]; self.quotes={}; self.index=None; self.ind=None; self.model={'status':'Waiting for history'}; self.signal='NO TRADE'; self.reason='Connect market-data provider'; self.status='Disconnected'; self.last_poll=None; self.last_candle=0; self.last_master=None; self.last_entry_bar=None; self.last_error_log=0; self.news={'status':'Waiting','items':[],'risk':False}; self.last_news=0; self.greeks={}; self.last_greeks=0; self.greeks_exp=None; self.greeks_status='Waiting'; self.db.execute('CREATE TABLE IF NOT EXISTS observations (time TEXT PRIMARY KEY, body TEXT)'); self.db.commit()
         self.db.execute('CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL, body TEXT NOT NULL)'); self.db.commit()
         self.last_decision_key=None
         row=self.db.execute('SELECT body FROM state WHERE id=1').fetchone()
@@ -234,8 +323,8 @@ class Engine:
             except Exception:
                 failed=True
                 with self.lock:
-                    self.status='Feed unavailable'; self.reason='Data request failed; no new entries'; self.signal='NO TRADE'; self.quotes={}; self.index=None
-                    if time.monotonic()-self.last_error_log>60: self.log('FEED','Data request failed; check connection, JWT and broker access'); self.last_error_log=time.monotonic()
+                    self.status='Feed unavailable'; self.reason=(getattr(self.broker,'last_error',None) or 'Data request failed')+'; no new entries'; self.signal='NO TRADE'; self.quotes={}; self.index=None
+                    if time.monotonic()-self.last_error_log>60: self.log('FEED',self.reason); print('MARKET DATA | '+self.reason,flush=True); self.last_error_log=time.monotonic()
             with self.lock:
                 position=bool(self.pos)
                 try:
@@ -251,7 +340,7 @@ class Engine:
             time.sleep(poll_delay(now(),self.broker.configured(),position,failed))
     def tick(self):
         if not self.broker.configured():
-            with self.lock: self.status='Not connected'; self.reason='Set Angel One API key and session JWT, then restart.'; self.signal='NO TRADE'; self.index=None; self.quotes={}
+            with self.lock: self.status='Not connected'; self.reason='Configure UPSTOX_ANALYTICS_TOKEN or Angel One market-data credentials, then restart.'; self.signal='NO TRADE'; self.index=None; self.quotes={}
             return
         t=now()
         if not session_open(t):
@@ -283,7 +372,9 @@ class Engine:
         with self.lock: oldpos=self.pos.copy() if self.pos else None
         tokens=list({c['token'] for c in chosen}|({oldpos['token']} if oldpos else set())); quotes=self.broker.quotes({'NFO':tokens})
         with self.lock:
-            self.index=ix; self.quotes=quotes; self.options=chosen; self.status='Live' if fresh(ix) else 'Stale index feed'; self.last_poll=stamp(); self.signal='NO TRADE'
+            was_live=self.status=='Live'; self.index=ix; self.quotes=quotes; self.options=chosen; self.status='Live' if fresh(ix) else 'Stale index feed';
+            if self.status=='Live' and not was_live: print('MARKET DATA | fresh index feed accepted; fresh option quotes '+str(sum(fresh(q) for q in quotes.values())),flush=True)
+            self.last_poll=stamp(); self.signal='NO TRADE'
             # Actual broker observations only; no synthetic prices are persisted.
             self.db.execute('INSERT OR REPLACE INTO observations VALUES (?,?)',(self.last_poll,json.dumps({'index':ix,'options':chosen,'quotes':quotes,'greeks_status':self.greeks_status},allow_nan=False))); self.db.commit()
             if self.pos:
@@ -318,4 +409,4 @@ class Engine:
             opts=[]
             for c in self.options:
                 q=self.quotes.get(c['token'],{}); b=depth(q,'buy'); a=depth(q,'sell'); opts.append({**c,'bid':b[0][0] if b else None,'ask':a[0][0] if a else None,'oi':q.get('opnInterest'),'volume':q.get('tradeVolume'),'ltp':q.get('ltp'),'greeks':self.greeks.get((c['strike'],c['type'])) if self.greeks_exp==c['expiry'] and time.monotonic()-self.last_greeks<180 else None,'fresh':fresh(q) and self.status=='Live'})
-            return {'status':self.status,'market_session':'REGULAR SESSION' if session_open(now()) else 'STANDBY','poll_seconds':poll_delay(now(),self.broker.configured(),bool(self.pos)),'auto':self.auto,'halted':self.halted,'pending':self.pending,'cfg':self.cfg,'trades':self.trades[:300],'logs':self.logs[:100],'position':pos,'options':opts,'index':self.index.get('ltp') if self.index else None,'index_time':self.index.get('exchFeedTime') if self.index else None,'last_poll':self.last_poll,'candles':self.candles[-100:],'ind':self.ind,'model':self.model,'signal':self.signal,'reason':self.reason,'realized':round(self.realized(),2),'daily_realized':round(self.realized(now().date().isoformat()),2),'cash':round(self.cfg['capital']+self.realized()-(pos['entry']*pos['qty']+pos['entry_fee'] if pos else 0),2),'server_time':stamp(),'news':self.news,'greeks_status':self.greeks_status,'metrics':metrics(self.trades,self.cfg['capital']),'observations':self.db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]}
+            return {'provider':getattr(self.broker,'name','Angel One'),'provider_checks':sorted(getattr(self.broker,'verified',set())),'status':self.status,'market_session':'REGULAR SESSION' if session_open(now()) else 'STANDBY','poll_seconds':poll_delay(now(),self.broker.configured(),bool(self.pos)),'auto':self.auto,'halted':self.halted,'pending':self.pending,'cfg':self.cfg,'trades':self.trades[:300],'logs':self.logs[:100],'position':pos,'options':opts,'index':self.index.get('ltp') if self.index else None,'index_time':self.index.get('exchFeedTime') if self.index else None,'last_poll':self.last_poll,'candles':self.candles[-100:],'ind':self.ind,'model':self.model,'signal':self.signal,'reason':self.reason,'realized':round(self.realized(),2),'daily_realized':round(self.realized(now().date().isoformat()),2),'cash':round(self.cfg['capital']+self.realized()-(pos['entry']*pos['qty']+pos['entry_fee'] if pos else 0),2),'server_time':stamp(),'news':self.news,'greeks_status':self.greeks_status,'metrics':metrics(self.trades,self.cfg['capital']),'observations':self.db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]}
