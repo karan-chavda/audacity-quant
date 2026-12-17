@@ -7,6 +7,7 @@ load_dotenv()
 from engine import Engine
 from research import index_backtest, macro
 from analytics import institutional, model_lab, replay
+from hosted import PublicResearch
 RESEARCH_SLOT=threading.BoundedSemaphore(1)
 ROOT=pathlib.Path(__file__).resolve().parent
 PORT=int(os.getenv('PORT','8765')); PASSWORD=os.getenv('APP_PASSWORD',''); SECURE=os.getenv('SECURE_COOKIE','0')=='1'; HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
@@ -20,6 +21,7 @@ os.umask(0o077)
 if len(PASSWORD)<14: raise SystemExit('Set APP_PASSWORD to a unique password of at least 14 characters in .env')
 SALT=secrets.token_bytes(16); PWHASH=hashlib.scrypt(PASSWORD.encode(),salt=SALT,n=2**14,r=8,p=1); del PASSWORD; os.environ.pop('APP_PASSWORD',None)
 E=Engine(os.getenv('LEDGER_PATH',str(ROOT/'ledger.sqlite3'))); SESS={}; LOCK=threading.Lock(); FAIL=[]
+PUBLIC=PublicResearch(E.path)
 class H(BaseHTTPRequestHandler):
     server_version='Audacity'; sys_version=''; protocol_version='HTTP/1.0'
     def setup(self):
@@ -49,6 +51,8 @@ class H(BaseHTTPRequestHandler):
         if p in files: return self.send(200,(ROOT/'static'/files[p]).read_bytes(),{'/':'text/html; charset=utf-8','/app.js':'text/javascript; charset=utf-8','/style.css':'text/css; charset=utf-8','/institutional.js':'text/javascript; charset=utf-8','/institutional.css':'text/css; charset=utf-8'}[p])
         key,s=self.auth()
         if not s: return self.send(401,{'error':'Sign in required'})
+        if p=='/api/public/status':return self.send(200,PUBLIC.status())
+        if p=='/api/public/data':return self.send(200,PUBLIC.public_data())
         if p=='/api/state': return self.send(200,{**E.snapshot(),'csrf':s['csrf']})
         if p=='/api/decisions':
             with E.lock: records=E.decision_rows(150)
@@ -119,6 +123,7 @@ class H(BaseHTTPRequestHandler):
         if p=='/api/logout':
             with LOCK: SESS.pop(key,None)
             return self.send(200,{'ok':True},cookie='aqs=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
+        if p=='/api/public/analyze':return self.send(200,PUBLIC.analyze())
         if p=='/api/control':
             try: E.control(d.get('action'),d); return self.send(200,{'ok':True})
             except (ValueError,TypeError) as e: return self.send(400,{'error':str(e)})
