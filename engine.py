@@ -218,18 +218,19 @@ def forecast(rows):
         model=make_pipeline(StandardScaler(),LogisticRegression(max_iter=500)); model.fit(X[:cut-3],y[:cut-3]); acc=float(model.score(X[cut:],y[cut:])); baseline=max(sum(y[cut:]),len(y)-cut-sum(y[cut:]))/(len(y)-cut)
         f=features(rows); p=float(model.predict_proba([vector(f)])[0][1]); return {'status':'Experimental / advisory only','p_up':round(p*100,1),'accuracy':round(acc*100,1),'baseline':round(baseline*100,1),'samples':len(y),'horizon':'15 minutes','note':'Uncalibrated direction probability; not a trade win probability.'}
     except Exception: return {'status':'Model unavailable'}
-DEFAULT={'capital':25000,'max_trade_pct':10,'daily_loss_pct':2,'stop_pct':15,'target_pct':25,'fee_per_side':35,'max_spread_pct':2,'max_trades':3,'require_news':0,'require_model':0,'require_greeks':0}
+DEFAULT={'capital':25000,'max_trade_pct':10,'daily_loss_pct':2,'stop_pct':15,'target_pct':25,'fee_per_side':35,'max_spread_pct':2,'max_trades':3,'require_news':0,'require_model':0,'require_greeks':0,'trail_enabled':1,'trail_activation_pct':10,'trail_giveback_pct':35,'break_even_pct':5,'planned_trade_risk_pct':5,'reversal_exit':1}
 class Engine:
     def __init__(self,path='ledger.sqlite3',broker=None):
         self.lock=threading.RLock(); self.broker=broker or (UpstoxBroker() if os.getenv('UPSTOX_ANALYTICS_TOKEN','').strip() else Broker()); self.path=path; self.db=sqlite3.connect(path,check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT)'); self.db.commit(); self.cfg=DEFAULT.copy(); self.trades=[]; self.pos=None; self.logs=[]; self.auto=False; self.halted=False; self.pending=False; self.candles=[]; self.options=[]; self.contracts=[]; self.quotes={}; self.index=None; self.ind=None; self.model={'status':'Waiting for history'}; self.signal='NO TRADE'; self.reason='Connect market-data provider'; self.status='Disconnected'; self.last_poll=None; self.last_candle=0; self.last_master=None; self.last_entry_bar=None; self.last_error_log=0; self.news={'status':'Waiting','items':[],'risk':False}; self.last_news=0; self.greeks={}; self.last_greeks=0; self.greeks_exp=None; self.greeks_status='Waiting'; self.db.execute('CREATE TABLE IF NOT EXISTS observations (time TEXT PRIMARY KEY, body TEXT)'); self.db.commit()
         self.db.execute('CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL, body TEXT NOT NULL)'); self.db.commit()
-        self.last_decision_key=None
+        self.last_decision_key=None; self.rejection_keys={}; self.last_exit_bar=None; self.last_position_check=None
         row=self.db.execute('SELECT body FROM state WHERE id=1').fetchone()
         if row:
-            d=json.loads(row[0]); self.cfg.update(d['cfg']); self.trades=d['trades']; self.pos=d['pos']; self.logs=d['logs']; self.halted=d['halted']; self.pending=d.get('pending',False); self.last_entry_bar=d.get('last_entry_bar')
+            d=json.loads(row[0]); self.cfg.update(d['cfg']); self.trades=d['trades']; self.pos=d['pos']; self.logs=d['logs']; self.halted=d['halted']; self.pending=d.get('pending',False); self.last_entry_bar=d.get('last_entry_bar'); self.last_exit_bar=d.get('last_exit_bar')
+        if self.pos: self.restore_excursion()
         self.log('SYSTEM','Started in paused paper mode. No live order capability.')
     def save(self):
-        d={k:getattr(self,k) for k in ('cfg','trades','pos','logs','halted','pending','last_entry_bar')}; self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)',(json.dumps(d,allow_nan=False),)); self.db.commit()
+        d={k:getattr(self,k) for k in ('cfg','trades','pos','logs','halted','pending','last_entry_bar','last_exit_bar')}; self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)',(json.dumps(d,allow_nan=False),)); self.db.commit()
     def log(self,kind,msg):
         self.logs=([{'time':stamp(),'kind':kind,'message':msg}]+self.logs)[:1000]; self.save()
     def decision(self,kind,reason,contract=None,details=None,dedupe=False):
@@ -238,7 +239,14 @@ class Engine:
         key=(kind,reason,bar,contract,self.auto,self.halted,self.status)
         if dedupe and key==self.last_decision_key: return
         data={'kind':kind,'reason':reason,'contract':contract,'candle':bar,'signal':self.signal,'feed':self.status,'auto':self.auto,'halted':self.halted,'index':self.index.get('ltp') if self.index else None,'features':self.ind,'model':self.model,'news_status':self.news.get('status'),'news_risk':self.news.get('risk'),'policy':dict(self.cfg),'details':details or {}}
+        if kind=='REJECT':
+            if len(self.rejection_keys)>200: self.rejection_keys.clear()
+            if key in self.rejection_keys:
+                rowid,count,first=self.rejection_keys[key]; data.update(occurrences=count+1,first_seen=first)
+                self.db.execute('UPDATE decisions SET time=?,body=? WHERE id=?',(stamp(),json.dumps(data,allow_nan=False),rowid)); self.db.commit(); self.rejection_keys[key]=(rowid,count+1,first); return
+            data.update(occurrences=1,first_seen=stamp())
         cur=self.db.execute('INSERT INTO decisions(time,body) VALUES (?,?)',(stamp(),json.dumps(data,allow_nan=False)))
+        if kind=='REJECT': self.rejection_keys[key]=(cur.lastrowid,1,data['first_seen'])
         if cur.lastrowid%100==0: self.db.execute('DELETE FROM decisions WHERE id<=?',(cur.lastrowid-10000,))
         self.db.commit()
         if dedupe:self.last_decision_key=key
@@ -248,6 +256,71 @@ class Engine:
     def mark(self):
         if not self.pos: return None
         q=self.quotes.get(self.pos['token'],{}); return fill_price(q,'buy',self.pos['qty']) if session_open(now()) and fresh(q) else None
+    def net_at(self,pos,mark):
+        return round((mark-pos['entry'])*pos['qty']-pos['entry_fee']-self.cfg['fee_per_side'],2)
+    def restore_excursion(self):
+        # Recover only observed executable marks, never invent fills or backdate exits.
+        x=self.pos
+        if not x: return
+        x.setdefault('initial_stop',x['stop']); x.setdefault('peak_net',None); x.setdefault('worst_net',None)
+        x.setdefault('protection_since',stamp()); x.setdefault('active_stop',x['stop'])
+        entry=parse_time(x.get('entry_time'))
+        if not entry:return
+        records=self.db.execute('SELECT time,body FROM observations WHERE time>=? ORDER BY time DESC LIMIT 10000',(x['entry_time'],)).fetchall()
+        for ts,body in reversed(records):
+            try:
+                t=parse_time(ts); q=json.loads(body).get('quotes',{}).get(x['token'],{})
+                if not t or t<entry or not fresh(q,t):continue
+                mark=fill_price(q,'buy',x['qty'])
+                if mark is not None:self.track_excursion(mark,ts,save=False)
+            except (ValueError,TypeError,KeyError):continue
+        self.save()
+    def track_excursion(self,m,ts=None,save=True):
+        x=self.pos
+        if not x or m is None:return
+        ts=ts or stamp(); net=self.net_at(x,m); before=(x.get('peak_net'),x.get('worst_net'),x.get('active_stop'))
+        x.setdefault('initial_stop',x['stop']); x.setdefault('protection_since',ts)
+        if x.get('peak_net') is None or net>x['peak_net']:x['peak_net']=net;x['peak_time']=ts
+        if x.get('worst_net') is None or net<x['worst_net']:x['worst_net']=net;x['worst_time']=ts
+        floor=x.get('active_stop',x['initial_stop']); mode=x.get('protection_mode','FIXED')
+        premium=x['entry']*x['qty']; fees=x['entry_fee']+self.cfg['fee_per_side']
+        if self.cfg['trail_enabled'] and x['peak_net']>0:
+            if x['peak_net']>=premium*self.cfg['break_even_pct']/100:
+                b=x['entry']+fees/x['qty']
+                if b>floor:floor=b;mode='BREAK EVEN'
+            if x['peak_net']>=premium*self.cfg['trail_activation_pct']/100:
+                locked=x['peak_net']*(1-self.cfg['trail_giveback_pct']/100)
+                b=x['entry']+(locked+fees)/x['qty']
+                if b>floor:floor=b;mode='TRAIL'
+        x['active_stop']=floor;x['protection_mode']=mode
+        changed=before!=(x.get('peak_net'),x.get('worst_net'),x.get('active_stop'))
+        if save and changed:
+            self.save()
+            if before[2] is None or floor>before[2]:
+                self.decision('PROTECTION','Exit floor raised: '+mode,x['symbol'],{'active_stop':floor,'peak_net':x['peak_net'],'worst_net':x['worst_net'],'net_at_floor':self.net_at(x,floor)})
+    def monitor_position(self):
+        # Called before ancillary data work, even while new entries are paused.
+        if not self.pos:return False
+        x=self.pos;m=self.mark();self.last_position_check=stamp()
+        if m is not None:self.track_excursion(m)
+        if self.pending:self.close('Pending exit')
+        elif now().time()>=dt.time(15,15) or parse_time(x['entry_time']).date()<now().date():self.close('Session exit')
+        elif m is not None:
+            if m<=x['initial_stop']:self.close('Fixed stop loss reached')
+            elif m<=x['active_stop']:self.close('Profit protection: '+x.get('protection_mode','TRAIL'))
+            elif m>=x['target']:self.close('Profit target reached')
+            elif self.daily_pnl()<=-self.cfg['capital']*self.cfg['daily_loss_pct']/100:self.close('Daily risk threshold reached')
+        return self.pos is None
+    def reversal_check(self):
+        if not self.pos or not self.cfg['reversal_exit'] or not self.ind or not self.candles:return False
+        x=self.pos;t=parse_time(self.candles[-1][0]); entry=parse_time(x['entry_time'])
+        if not t or not entry or t<entry or not 0<=(now()-(t+dt.timedelta(minutes=5))).total_seconds()<=420:return False
+        f=self.ind
+        opposite=(x['type']=='CE' and f['trend']<-.15 and f['rsi']<45 and f['breakout_down']>0) or (x['type']=='PE' and f['trend']>.15 and f['rsi']>55 and f['breakout_up']>0)
+        if opposite:
+            self.close('Confirmed opposing completed-candle momentum')
+            return True
+        return False
     def daily_pnl(self):
         p=self.realized(now().date().isoformat()); m=self.mark()
         if self.pos and m is not None: p+=(m-self.pos['entry'])*self.pos['qty']-self.pos['entry_fee']-self.cfg['fee_per_side']
@@ -277,19 +350,22 @@ class Engine:
         if spread>self.cfg['max_spread_pct']: raise ValueError('Spread exceeds configured limit')
         fee=self.cfg['fee_per_side']; exposure=p*qty+2*fee; balance=self.cfg['capital']+self.realized()
         remaining=self.cfg['capital']*self.cfg['daily_loss_pct']/100+self.daily_pnl()
-        if exposure>min(balance,self.cfg['capital']*self.cfg['max_trade_pct']/100,remaining): raise ValueError('Full premium at risk exceeds capital or remaining daily risk budget')
-        context={'quote_time':q.get('exchFeedTime') or q.get('exchangeFeedTime'),'bid':bid[0][0],'ask':ask[0][0],'bid_depth':bid,'ask_depth':ask,'spread_pct':spread,'premium_at_risk':exposure,'daily_budget_remaining':remaining,'cash_before':balance,'greeks':greek,'features':self.ind,'model':self.model,'news_status':self.news.get('status'),'news_risk':self.news.get('risk'),'policy':dict(self.cfg),'index':self.index.get('ltp') if self.index else None}
-        self.pos={**c,'entry_context':context,'entry':p,'qty':qty,'entry_fee':fee,'entry_time':stamp(),'stop':round(p*(1-self.cfg['stop_pct']/100),2),'target':round(p*(1+self.cfg['target_pct']/100),2),'source':'manual' if manual else 'auto','entry_reason':self.reason if not manual else 'Manual paper entry'}; self.last_entry_bar=self.candles[-1][0] if self.candles else None; self.log('ENTRY',f"Paper BUY {c['symbol']} x{qty} @ {p:.2f}"); self.decision('BUY',self.pos['entry_reason'],c['symbol'],{'qty':qty,'fill':p,'source':self.pos['source'],**context})
+        planned=p*qty*self.cfg['stop_pct']/100+2*fee
+        max_exposure=min(balance,self.cfg['capital']*self.cfg['max_trade_pct']/100,remaining)
+        if exposure>max_exposure: raise ValueError(f'Full premium at risk {exposure:.2f} exceeds allowed {max_exposure:.2f}')
+        if planned>self.cfg['capital']*self.cfg['planned_trade_risk_pct']/100: raise ValueError(f'Planned stop risk {planned:.2f} exceeds planned trade budget {self.cfg["capital"]*self.cfg["planned_trade_risk_pct"]/100:.2f}')
+        context={'quote_time':q.get('exchFeedTime') or q.get('exchangeFeedTime'),'bid':bid[0][0],'ask':ask[0][0],'bid_depth':bid,'ask_depth':ask,'spread_pct':spread,'premium_at_risk':exposure,'planned_stop_risk':planned,'maximum_exposure_allowed':max_exposure,'daily_budget_remaining':remaining,'cash_before':balance,'greeks':greek,'features':self.ind,'model':self.model,'news_status':self.news.get('status'),'news_risk':self.news.get('risk'),'policy':dict(self.cfg),'index':self.index.get('ltp') if self.index else None}
+        self.pos={**c,'entry_context':context,'entry':p,'qty':qty,'entry_fee':fee,'entry_time':stamp(),'stop':round(p*(1-self.cfg['stop_pct']/100),2),'target':round(p*(1+self.cfg['target_pct']/100),2),'source':'manual' if manual else 'auto','entry_reason':self.reason if not manual else 'Manual paper entry'}; self.pos['initial_stop']=self.pos['stop']; self.pos['active_stop']=self.pos['stop']; self.pos['protection_since']=stamp(); self.pos['peak_net']=None; self.pos['worst_net']=None; self.last_entry_bar=self.candles[-1][0] if self.candles else None; self.log('ENTRY',f"Paper BUY {c['symbol']} x{qty} @ {p:.2f}"); self.decision('BUY',self.pos['entry_reason'],c['symbol'],{'qty':qty,'fill':p,'source':self.pos['source'],**context})
     def close(self,reason):
         if not self.pos: self.pending=False; self.save(); return True
         p=self.mark()
         if p is None:
             if not self.pending: self.pending=True; self.pos['pending_reason']=reason; self.log('RISK','Exit requested; waiting for fresh executable bid depth'); self.decision('EXIT_PENDING',reason,self.pos['symbol'])
             return False
-        x=self.pos; reason=x.get('pending_reason',reason) if reason=='Pending exit' else reason
+        self.track_excursion(p); x=self.pos; reason=x.get('pending_reason',reason) if reason=='Pending exit' else reason
         q=self.quotes.get(x['token'],{}); gross=round((p-x['entry'])*x['qty'],2); fee=self.cfg['fee_per_side']; pnl=round(gross-x['entry_fee']-fee,2)
-        context={'quote_time':q.get('exchFeedTime') or q.get('exchangeFeedTime'),'bid_depth':depth(q,'buy'),'fill':p,'qty':x['qty'],'gross_pnl':gross,'exit_fee':fee,'net_pnl':pnl,'stop':x['stop'],'target':x['target']}
-        self.trades.insert(0,{**x,'exit':p,'exit_time':stamp(),'exit_reason':reason,'exit_context':context,'pnl':pnl}); self.pos=None; self.pending=False; self.log('EXIT',f"Paper SELL {x['symbol']} @ {p:.2f}; P&L {pnl:.2f}; {reason}"); self.decision('SELL',reason,x['symbol'],context); return True
+        context={'quote_time':q.get('exchFeedTime') or q.get('exchangeFeedTime'),'bid_depth':depth(q,'buy'),'fill':p,'qty':x['qty'],'gross_pnl':gross,'exit_fee':fee,'net_pnl':pnl,'stop':x['stop'],'target':x['target'],'active_stop':x.get('active_stop'),'peak_net':x.get('peak_net'),'worst_net':x.get('worst_net'),'giveback':round(x['peak_net']-pnl,2) if x.get('peak_net') is not None else None}
+        self.trades.insert(0,{**x,'exit':p,'exit_time':stamp(),'exit_reason':reason,'exit_context':context,'pnl':pnl}); self.pos=None; self.pending=False; self.last_exit_bar=self.candles[-1][0] if self.candles else None; self.log('EXIT',f"Paper SELL {x['symbol']} @ {p:.2f}; P&L {pnl:.2f}; {reason}"); self.decision('SELL',reason,x['symbol'],context); return True
     def control(self,action,data):
         with self.lock:
             if action=='start':
@@ -308,11 +384,12 @@ class Engine:
                     self.decision('MANUAL_REJECT',str(exc),token); raise
             elif action=='settings':
                 if self.pos: raise ValueError('Close position before changing settings')
-                limits={'capital':(1000,1e7),'max_trade_pct':(.1,100),'daily_loss_pct':(.1,100),'stop_pct':(1,95),'target_pct':(1,300),'fee_per_side':(0,1000),'max_spread_pct':(.1,20),'max_trades':(1,30),'require_news':(0,1),'require_model':(0,1),'require_greeks':(0,1)}; new={}
+                limits={'capital':(1000,1e7),'max_trade_pct':(.1,100),'daily_loss_pct':(.1,100),'stop_pct':(1,95),'target_pct':(1,300),'fee_per_side':(0,1000),'max_spread_pct':(.1,20),'max_trades':(1,30),'require_news':(0,1),'require_model':(0,1),'require_greeks':(0,1),'trail_enabled':(0,1),'trail_activation_pct':(1,100),'trail_giveback_pct':(5,95),'break_even_pct':(1,100),'planned_trade_risk_pct':(.1,100),'reversal_exit':(0,1)}; new={}
                 for k,(lo,hi) in limits.items():
                     v=num(data.get(k,self.cfg[k]));
-                    if not lo<=v<=hi or (k in ('max_trades','require_news','require_model','require_greeks') and int(v)!=v): raise ValueError('Invalid '+k)
+                    if not lo<=v<=hi or (k in ('max_trades','require_news','require_model','require_greeks','trail_enabled','reversal_exit') and int(v)!=v): raise ValueError('Invalid '+k)
                     new[k]=v
+                if new['break_even_pct']>new['trail_activation_pct']: raise ValueError('Break-even activation cannot exceed trailing activation')
                 if self.trades and new['capital']!=self.cfg['capital']: raise ValueError('Starting capital is locked after first trade')
                 self.auto=False; self.cfg=new; self.log('CONTROL','Risk settings saved; auto paused')
             else: raise ValueError('Unknown control')
@@ -348,6 +425,19 @@ class Engine:
                 self.status='Market closed'; self.reason='Outside regular market hours; no fills'; self.signal='NO TRADE'; self.index=None; self.quotes={}
                 if self.pos and not self.pending: self.pending=True; self.log('RISK','Market closed with unresolved position; next fresh executable bid required')
             return
+        # Independent position quote first; ancillary APIs cannot suppress exit monitoring.
+        with self.lock: open_token=self.pos['token'] if self.pos else None
+        if open_token:
+            try: held=self.broker.quotes({'NFO':[open_token]})
+            except Exception:
+                with self.lock:
+                    self.quotes.pop(open_token,None)
+                    if self.pos and self.pos['token']==open_token and now().time()>=dt.time(15,15): self.close('Session exit; quote unavailable')
+                raise
+            with self.lock:
+                if self.pos and self.pos['token']==open_token:
+                    self.quotes.pop(open_token,None); self.quotes.update(held)
+                    if self.monitor_position(): return
         if time.monotonic()-self.last_news>180 or not self.last_news:
             n=news()
             with self.lock: self.news=n; self.last_news=time.monotonic()
@@ -377,19 +467,13 @@ class Engine:
             self.last_poll=stamp(); self.signal='NO TRADE'
             # Actual broker observations only; no synthetic prices are persisted.
             self.db.execute('INSERT OR REPLACE INTO observations VALUES (?,?)',(self.last_poll,json.dumps({'index':ix,'options':chosen,'quotes':quotes,'greeks_status':self.greeks_status},allow_nan=False))); self.db.commit()
-            if self.pos:
-                m=self.mark()
-                if self.pending: self.close('Pending exit')
-                elif m is not None and m<=self.pos['stop']: self.close('Stop loss reached')
-                elif m is not None and m>=self.pos['target']: self.close('Profit target reached')
-                elif m is not None and self.daily_pnl()<=-self.cfg['capital']*self.cfg['daily_loss_pct']/100: self.close('Daily risk threshold reached')
-                elif now().time()>=dt.time(15,15): self.close('End of day exit')
+            if self.pos and (self.monitor_position() or self.reversal_check()): return
             f=self.ind; last=parse_time(self.candles[-1][0]) if self.candles else None
             if not f or not last or not 0<=(now()-(last+dt.timedelta(minutes=5))).total_seconds()<=420: self.reason='Waiting for recent completed candles'; return
             if f['trend']>0.15 and f['breakout_up']>0 and 50<f['rsi']<78: self.signal='CE'
             elif f['trend']<-.15 and f['breakout_down']>0 and 22<f['rsi']<50: self.signal='PE'
             self.reason=f"EMA trend {f['trend']:+.2f} ATR; RSI {f['rsi']:.1f}; breakout {max(f['breakout_up'],f['breakout_down']):+.2f} ATR. Rule-based, unvalidated."
-            if self.auto and self.signal!='NO TRADE' and self.last_entry_bar!=self.candles[-1][0]:
+            if self.auto and self.signal!='NO TRADE' and self.last_entry_bar!=self.candles[-1][0] and self.last_exit_bar!=self.candles[-1][0]:
                 gate=self.gate()
                 if self.cfg['require_model']:
                     m=self.model; p=m.get('p_up'); aligned=p is not None and (p>=60 if self.signal=='CE' else p<=40)
@@ -398,10 +482,12 @@ class Engine:
                 # Rank by observed spread first, then distance to at-the-money.
                 def rank(c):
                     q=quotes.get(c['token'],{}); a=depth(q,'sell'); b=depth(q,'buy'); return ((a[0][0]-b[0][0])/max(a[0][0],.01) if a and b and fresh(q) else float('inf'),abs(c['strike']-spot))
+                rejected=[]
                 for c in sorted(chosen,key=rank):
                     if c['type']!=self.signal: continue
                     try: self.buy(c['token']); break
-                    except ValueError as e: self.decision('REJECT',str(e),c['symbol'],{'token':c['token'],'quote':quotes.get(c['token'],{})}); self.reason+=' '+str(e); continue
+                    except ValueError as e: self.decision('REJECT',str(e),c['symbol'],{'token':c['token'],'quote':quotes.get(c['token'],{})}); rejected.append(str(e)); continue
+                if rejected and not self.pos: self.reason+=' | '+str(len(rejected))+' contracts rejected; inspect AUDIT.'
     def snapshot(self):
         with self.lock:
             pos=dict(self.pos) if self.pos else None; m=self.mark()
@@ -409,4 +495,4 @@ class Engine:
             opts=[]
             for c in self.options:
                 q=self.quotes.get(c['token'],{}); b=depth(q,'buy'); a=depth(q,'sell'); opts.append({**c,'bid':b[0][0] if b else None,'ask':a[0][0] if a else None,'oi':q.get('opnInterest'),'volume':q.get('tradeVolume'),'ltp':q.get('ltp'),'greeks':self.greeks.get((c['strike'],c['type'])) if self.greeks_exp==c['expiry'] and time.monotonic()-self.last_greeks<180 else None,'fresh':fresh(q) and self.status=='Live'})
-            return {'provider':getattr(self.broker,'name','Angel One'),'provider_checks':sorted(getattr(self.broker,'verified',set())),'status':self.status,'market_session':'REGULAR SESSION' if session_open(now()) else 'STANDBY','poll_seconds':poll_delay(now(),self.broker.configured(),bool(self.pos)),'auto':self.auto,'halted':self.halted,'pending':self.pending,'cfg':self.cfg,'trades':self.trades[:300],'logs':self.logs[:100],'position':pos,'options':opts,'index':self.index.get('ltp') if self.index else None,'index_time':self.index.get('exchFeedTime') if self.index else None,'last_poll':self.last_poll,'candles':self.candles[-100:],'ind':self.ind,'model':self.model,'signal':self.signal,'reason':self.reason,'realized':round(self.realized(),2),'daily_realized':round(self.realized(now().date().isoformat()),2),'cash':round(self.cfg['capital']+self.realized()-(pos['entry']*pos['qty']+pos['entry_fee'] if pos else 0),2),'server_time':stamp(),'news':self.news,'greeks_status':self.greeks_status,'metrics':metrics(self.trades,self.cfg['capital']),'observations':self.db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]}
+            return {'provider':getattr(self.broker,'name','Angel One'),'provider_checks':sorted(getattr(self.broker,'verified',set())),'last_position_check':self.last_position_check,'status':self.status,'market_session':'REGULAR SESSION' if session_open(now()) else 'STANDBY','poll_seconds':poll_delay(now(),self.broker.configured(),bool(self.pos)),'auto':self.auto,'halted':self.halted,'pending':self.pending,'cfg':self.cfg,'trades':self.trades[:300],'logs':self.logs[:100],'position':pos,'options':opts,'index':self.index.get('ltp') if self.index else None,'index_time':self.index.get('exchFeedTime') if self.index else None,'last_poll':self.last_poll,'candles':self.candles[-100:],'ind':self.ind,'model':self.model,'signal':self.signal,'reason':self.reason,'realized':round(self.realized(),2),'daily_realized':round(self.realized(now().date().isoformat()),2),'cash':round(self.cfg['capital']+self.realized()-(pos['entry']*pos['qty']+pos['entry_fee'] if pos else 0),2),'server_time':stamp(),'news':self.news,'greeks_status':self.greeks_status,'metrics':metrics(self.trades,self.cfg['capital']),'observations':self.db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]}
