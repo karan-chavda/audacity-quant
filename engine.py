@@ -218,7 +218,7 @@ def forecast(rows):
         model=make_pipeline(StandardScaler(),LogisticRegression(max_iter=500)); model.fit(X[:cut-3],y[:cut-3]); acc=float(model.score(X[cut:],y[cut:])); baseline=max(sum(y[cut:]),len(y)-cut-sum(y[cut:]))/(len(y)-cut)
         f=features(rows); p=float(model.predict_proba([vector(f)])[0][1]); return {'status':'Experimental / advisory only','p_up':round(p*100,1),'accuracy':round(acc*100,1),'baseline':round(baseline*100,1),'samples':len(y),'horizon':'15 minutes','note':'Uncalibrated direction probability; not a trade win probability.'}
     except Exception: return {'status':'Model unavailable'}
-DEFAULT={'capital':25000,'max_trade_pct':10,'daily_loss_pct':2,'stop_pct':15,'target_pct':25,'fee_per_side':35,'max_spread_pct':2,'max_trades':3,'require_news':0,'require_model':0,'require_greeks':0,'trail_enabled':1,'trail_activation_pct':10,'trail_giveback_pct':35,'break_even_pct':5,'planned_trade_risk_pct':5,'reversal_exit':1}
+DEFAULT={'capital':25000,'max_trade_pct':10,'daily_loss_pct':2,'stop_pct':15,'target_pct':25,'fee_per_side':35,'max_spread_pct':2,'max_trades':3,'require_news':0,'require_model':0,'require_greeks':0,'trail_enabled':1,'trail_activation_pct':10,'trail_giveback_pct':35,'break_even_pct':5,'planned_trade_risk_pct':5,'reversal_exit':1,'volatility_trail':0,'volatility_multiplier':3}
 class Engine:
     def __init__(self,path='ledger.sqlite3',broker=None):
         self.lock=threading.RLock(); self.broker=broker or (UpstoxBroker() if os.getenv('UPSTOX_ANALYTICS_TOKEN','').strip() else Broker()); self.path=path; self.db=sqlite3.connect(path,check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT)'); self.db.commit(); self.cfg=DEFAULT.copy(); self.trades=[]; self.pos=None; self.logs=[]; self.auto=False; self.halted=False; self.pending=False; self.candles=[]; self.options=[]; self.contracts=[]; self.quotes={}; self.index=None; self.ind=None; self.model={'status':'Waiting for history'}; self.signal='NO TRADE'; self.reason='Connect market-data provider'; self.status='Disconnected'; self.last_poll=None; self.last_candle=0; self.last_master=None; self.last_entry_bar=None; self.last_error_log=0; self.news={'status':'Waiting','items':[],'risk':False}; self.last_news=0; self.greeks={}; self.last_greeks=0; self.greeks_exp=None; self.greeks_status='Waiting'; self.db.execute('CREATE TABLE IF NOT EXISTS observations (time TEXT PRIMARY KEY, body TEXT)'); self.db.commit()
@@ -293,6 +293,13 @@ class Engine:
                 locked=x['peak_net']*(1-self.cfg['trail_giveback_pct']/100)
                 b=x['entry']+(locked+fees)/x['qty']
                 if b>floor:floor=b;mode='TRAIL'
+        # Experimental adaptive floor uses successive observed option bids, not index ATR.
+        marks=x.setdefault('recent_marks',[])
+        if not marks or marks[-1][0]!=ts:marks.append([ts,m]);del marks[:-24]
+        if self.cfg['trail_enabled'] and self.cfg['volatility_trail'] and mode!='FIXED' and len(marks)>=12:
+            changes=[abs(b[1]-a[1]) for a,b in zip(marks,marks[1:])]; distance=max(.05,sum(changes)/len(changes))*self.cfg['volatility_multiplier']
+            peak_price=x['entry']+(x['peak_net']+fees)/x['qty'];candidate=peak_price-distance
+            if candidate>floor:floor=candidate;mode='VOLATILITY TRAIL'
         x['active_stop']=floor;x['protection_mode']=mode
         changed=before!=(x.get('peak_net'),x.get('worst_net'),x.get('active_stop'))
         if save and changed:
@@ -350,7 +357,7 @@ class Engine:
         spread=(ask[0][0]-bid[0][0])/((ask[0][0]+bid[0][0])/2)*100
         if spread>self.cfg['max_spread_pct']: raise ValueError('Spread exceeds configured limit')
         fee=self.cfg['fee_per_side']; exposure=p*qty+2*fee; balance=self.cfg['capital']+self.realized()
-        remaining=self.cfg['capital']*self.cfg['daily_loss_pct']/100+self.daily_pnl()
+        remaining=self.cfg['capital']*self.cfg['daily_loss_pct']/100+min(0,self.daily_pnl())
         planned=p*qty*self.cfg['stop_pct']/100+2*fee
         max_exposure=min(balance,self.cfg['capital']*self.cfg['max_trade_pct']/100,remaining)
         if exposure>max_exposure: raise ValueError(f'Full premium at risk {exposure:.2f} exceeds allowed {max_exposure:.2f}')
@@ -385,10 +392,10 @@ class Engine:
                     self.decision('MANUAL_REJECT',str(exc),token); raise
             elif action=='settings':
                 if self.pos: raise ValueError('Close position before changing settings')
-                limits={'capital':(1000,1e7),'max_trade_pct':(.1,100),'daily_loss_pct':(.1,100),'stop_pct':(1,95),'target_pct':(1,300),'fee_per_side':(0,1000),'max_spread_pct':(.1,20),'max_trades':(1,30),'require_news':(0,1),'require_model':(0,1),'require_greeks':(0,1),'trail_enabled':(0,1),'trail_activation_pct':(1,100),'trail_giveback_pct':(5,95),'break_even_pct':(1,100),'planned_trade_risk_pct':(.1,100),'reversal_exit':(0,1)}; new={}
+                limits={'capital':(1000,1e7),'max_trade_pct':(.1,100),'daily_loss_pct':(.1,100),'stop_pct':(1,95),'target_pct':(1,300),'fee_per_side':(0,1000),'max_spread_pct':(.1,20),'max_trades':(1,30),'require_news':(0,1),'require_model':(0,1),'require_greeks':(0,1),'trail_enabled':(0,1),'trail_activation_pct':(1,100),'trail_giveback_pct':(5,95),'break_even_pct':(1,100),'planned_trade_risk_pct':(.1,100),'reversal_exit':(0,1),'volatility_trail':(0,1),'volatility_multiplier':(1,10)}; new={}
                 for k,(lo,hi) in limits.items():
                     v=num(data.get(k,self.cfg[k]));
-                    if not lo<=v<=hi or (k in ('max_trades','require_news','require_model','require_greeks','trail_enabled','reversal_exit') and int(v)!=v): raise ValueError('Invalid '+k)
+                    if not lo<=v<=hi or (k in ('max_trades','require_news','require_model','require_greeks','trail_enabled','reversal_exit','volatility_trail') and int(v)!=v): raise ValueError('Invalid '+k)
                     new[k]=v
                 if new['break_even_pct']>new['trail_activation_pct']: raise ValueError('Break-even activation cannot exceed trailing activation')
                 if self.trades and new['capital']!=self.cfg['capital']: raise ValueError('Starting capital is locked after first trade')

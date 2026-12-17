@@ -6,6 +6,8 @@ from dotenv import load_dotenv
 load_dotenv()
 from engine import Engine
 from research import index_backtest, macro
+from analytics import institutional, model_lab, replay
+RESEARCH_SLOT=threading.BoundedSemaphore(1)
 ROOT=pathlib.Path(__file__).resolve().parent
 PORT=int(os.getenv('PORT','8765')); PASSWORD=os.getenv('APP_PASSWORD',''); SECURE=os.getenv('SECURE_COOKIE','0')=='1'; HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
 CLOUD=os.getenv('AQ_CLOUD','0')=='1'
@@ -57,6 +59,21 @@ class H(BaseHTTPRequestHandler):
         if p=='/api/trades/detail':
             with E.lock: records=list(E.trades[:500]); position=dict(E.pos) if E.pos else None
             return self.send(200,{'trades':records,'position':position,'note':'Entry and exit snapshots are captured from this release onward.'})
+        if p in ('/api/institutional','/api/model-lab','/api/replay'):
+            if not RESEARCH_SLOT.acquire(blocking=False):return self.send(429,{'error':'Research task already running'})
+            try:
+                q=parse_qs(urlsplit(self.path).query)
+                if p=='/api/institutional':return self.send(200,institutional(q.get('kind',['fii'])[0],q.get('expiry',[None])[0],q.get('date',[None])[0]))
+                if p=='/api/model-lab':
+                    with E.lock:
+                        if E.auto or E.pos:return self.send(409,{'error':'Pause entries and close any open position before CPU-intensive research'})
+                        candles=list(E.candles)
+                    return self.send(200,model_lab(candles))
+                token=q.get('token',[''])[0];qty=int(q.get('qty',['1'])[0]);fee=float(q.get('fee',['35'])[0])
+                with E.lock:records=E.db.execute('SELECT time,body FROM observations ORDER BY time DESC LIMIT 2500').fetchall()
+                return self.send(200,replay(reversed(records),token,qty,fee))
+            except (ValueError,TypeError,OverflowError):return self.send(400,{'error':'Invalid research input'})
+            finally:RESEARCH_SLOT.release()
         if p=='/api/research':
             q=parse_qs(urlsplit(self.path).query)
             try:
