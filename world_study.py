@@ -139,10 +139,15 @@ def read_result(path):
     return json.loads(r[0]) if r else {'status':'Not run'}
 def run_world(engine):
     with engine.lock:
-        if engine.pos or engine.auto or engine.research_busy:return
+        if engine.research_busy:return
+        if engine.pos or engine.auto:
+            if read_result(engine.path).get('status')!='Complete':
+                with sqlite3.connect(engine.path,timeout=5) as db:db.execute('INSERT OR REPLACE INTO world_study VALUES(1,?)',(json.dumps({'status':'Blocked: pause entries and resolve open position first','markets':[]}),))
+            print('WORLD STUDY | blocked by active position or auto mode',flush=True);return
         engine.research_busy=True
     try:
         if read_result(engine.path).get('status')=='Complete':return
+        with sqlite3.connect(engine.path,timeout=5) as db:db.execute('INSERT OR REPLACE INTO world_study VALUES(1,?)',(json.dumps({'status':'Running','markets':[]}),))
         b=UpstoxBroker();result={'status':'Complete','markets':[],'note':'Earlier historical window not used in V6 comparison; fixed rules, 60/40 chronological split, no parameter search. Repeated research is not prospective validation. 30-minute index proxy exits except Brahmastra partial stop/MACD exit and final-half-hour momentum. 5/10 bps assumed cost. Brahmastra partial omits VWAP; pivot tolerance 0.5 ATR14, three-bar stop and MACD exit are explicit research choices. Futures VWAP is a typical-price times volume approximation on current contract only, not option P&L. No promotion.'}
         end=dt.date(2026,9,23)
         for market,key in MARKETS.items():

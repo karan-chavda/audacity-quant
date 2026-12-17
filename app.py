@@ -129,6 +129,11 @@ class H(BaseHTTPRequestHandler):
             with LOCK: SESS.pop(key,None)
             return self.send(200,{'ok':True},cookie='aqs=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
         if p=='/api/public/analyze':return self.send(200,PUBLIC.analyze())
+        if p=='/api/world-study/run':
+            with E.lock:
+                if E.pos or E.auto or E.research_busy:return self.send(409,{'error':'Pause entries, resolve any open position and wait for other research'})
+            if read_result(E.path).get('status')=='Complete':return self.send(200,{'status':'Results already stored'})
+            threading.Thread(target=run_world,args=(E,),daemon=True).start();return self.send(202,{'status':'Research requested'})
         if p=='/api/control':
             try: E.control(d.get('action'),d); return self.send(200,{'ok':True})
             except (ValueError,TypeError) as e: return self.send(400,{'error':str(e)})
