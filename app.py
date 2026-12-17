@@ -9,6 +9,7 @@ from research import index_backtest, macro
 from analytics import institutional, model_lab, replay
 from hosted import PublicResearch
 from validation import report
+from suite import run_suite, suite_status
 RESEARCH_SLOT=threading.BoundedSemaphore(1)
 ROOT=pathlib.Path(__file__).resolve().parent
 PORT=int(os.getenv('PORT','8765')); PASSWORD=os.getenv('APP_PASSWORD',''); SECURE=os.getenv('SECURE_COOKIE','0')=='1'; HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
@@ -54,6 +55,7 @@ class H(BaseHTTPRequestHandler):
         if not s: return self.send(401,{'error':'Sign in required'})
         if p=='/api/public/status':return self.send(200,PUBLIC.status())
         if p=='/api/public/data':return self.send(200,PUBLIC.public_data())
+        if p=='/api/strategy-suite':return self.send(200,suite_status(E.path))
         if p=='/api/state': return self.send(200,{**E.snapshot(),'csrf':s['csrf']})
         if p=='/api/decisions':
             with E.lock: records=E.decision_rows(150)
@@ -130,4 +132,4 @@ class H(BaseHTTPRequestHandler):
             except (ValueError,TypeError) as e: return self.send(400,{'error':str(e)})
         return self.send(404,{'error':'Not found'})
 if __name__=='__main__':
-    threading.Thread(target=E.run,daemon=True).start(); threading.Thread(target=report,args=(E,PUBLIC),daemon=True).start(); print(f'AUDACITY QUANT | http://127.0.0.1:{PORT} | PAPER ONLY',flush=True); ThreadingHTTPServer((BIND,PORT),H).serve_forever()
+    threading.Thread(target=E.run,daemon=True).start(); threading.Thread(target=run_suite,args=(E,),daemon=True).start(); print(f'AUDACITY QUANT | http://127.0.0.1:{PORT} | PAPER ONLY',flush=True); ThreadingHTTPServer((BIND,PORT),H).serve_forever()

@@ -89,7 +89,7 @@ def model_lab(rows):
     except Exception:out['status']='Model comparison unavailable'
     return out
 def replay(records,token,quantity,fee):
-    if not token.startswith('NSE_FO|') or not token[7:].isdigit() or not 1<=quantity<=10000 or not 0<=fee<=1000:raise ValueError('Invalid replay inputs')
+    if not token.startswith(('NSE_FO|','BSE_FO|')) or not token[7:].isdigit() or not 1<=quantity<=10000 or not 0<=fee<=1000:raise ValueError('Invalid replay inputs')
     events=[]
     for ts,body in records:
         try:
