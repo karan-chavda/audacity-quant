@@ -236,7 +236,8 @@ class Engine:
     def decision(self,kind,reason,contract=None,details=None,dedupe=False):
         # All callers hold the engine lock. Deduplicate identical state/contract evaluations within a candle.
         bar=self.candles[-1][0] if self.candles else None
-        key=(kind,reason,bar,contract,self.auto,self.halted,self.status)
+        category=('FULL_PREMIUM_LIMIT' if reason.startswith('Full premium at risk') else 'PLANNED_RISK_LIMIT' if reason.startswith('Planned stop risk') else reason)
+        key=(kind,category,bar,contract,self.auto,self.halted,self.status)
         if dedupe and key==self.last_decision_key: return
         data={'kind':kind,'reason':reason,'contract':contract,'candle':bar,'signal':self.signal,'feed':self.status,'auto':self.auto,'halted':self.halted,'index':self.index.get('ltp') if self.index else None,'features':self.ind,'model':self.model,'news_status':self.news.get('status'),'news_risk':self.news.get('risk'),'policy':dict(self.cfg),'details':details or {}}
         if kind=='REJECT':
@@ -301,10 +302,10 @@ class Engine:
     def monitor_position(self):
         # Called before ancillary data work, even while new entries are paused.
         if not self.pos:return False
-        x=self.pos;m=self.mark();self.last_position_check=stamp()
+        x=self.pos;m=self.mark();self.last_position_check=stamp(); entry=parse_time(x.get('entry_time'))
         if m is not None:self.track_excursion(m)
         if self.pending:self.close('Pending exit')
-        elif now().time()>=dt.time(15,15) or parse_time(x['entry_time']).date()<now().date():self.close('Session exit')
+        elif now().time()>=dt.time(15,15) or (entry and entry.date()<now().date()):self.close('Session exit')
         elif m is not None:
             if m<=x['initial_stop']:self.close('Fixed stop loss reached')
             elif m<=x['active_stop']:self.close('Profit protection: '+x.get('protection_mode','TRAIL'))
@@ -428,7 +429,7 @@ class Engine:
         # Independent position quote first; ancillary APIs cannot suppress exit monitoring.
         with self.lock: open_token=self.pos['token'] if self.pos else None
         if open_token:
-            try: held=self.broker.quotes({'NFO':[open_token]})
+            try: held=dict(self.broker.quotes({'NFO':[open_token]}))
             except Exception:
                 with self.lock:
                     self.quotes.pop(open_token,None)

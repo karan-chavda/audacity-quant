@@ -47,7 +47,7 @@ class RiskTest(unittest.TestCase):
         with patch('engine.now',return_value=T.replace(hour=16)):self.assertIsNone(self.e.mark())
     def test_position_exit_precedes_history_failure(self):
         self.buy();self.quote(80)
-        b=self.e.broker;b.configured=lambda:True;b.quotes=lambda x:self.e.quotes;b.instruments=lambda: (_ for _ in ()).throw(RuntimeError('history failure'))
+        b=self.e.broker;b.configured=lambda:True;b.quotes=lambda x:dict(self.e.quotes);b.instruments=lambda: (_ for _ in ()).throw(RuntimeError('history failure'))
         self.e.tick();self.assertIsNone(self.e.pos);self.assertEqual(self.e.trades[0]['exit'],80)
     def test_reversal(self):
         self.buy();self.e.ind={'trend':-1,'rsi':35,'breakout_down':1};self.e.candles=[[T.isoformat(),1,1,1,1]]
