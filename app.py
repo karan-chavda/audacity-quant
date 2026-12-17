@@ -8,6 +8,7 @@ from engine import Engine
 from research import index_backtest, macro
 from analytics import institutional, model_lab, replay
 from hosted import PublicResearch
+from validation import report
 RESEARCH_SLOT=threading.BoundedSemaphore(1)
 ROOT=pathlib.Path(__file__).resolve().parent
 PORT=int(os.getenv('PORT','8765')); PASSWORD=os.getenv('APP_PASSWORD',''); SECURE=os.getenv('SECURE_COOKIE','0')=='1'; HOSTS={f'127.0.0.1:{PORT}',f'localhost:{PORT}'}
@@ -129,4 +130,4 @@ class H(BaseHTTPRequestHandler):
             except (ValueError,TypeError) as e: return self.send(400,{'error':str(e)})
         return self.send(404,{'error':'Not found'})
 if __name__=='__main__':
-    threading.Thread(target=E.run,daemon=True).start(); print(f'AUDACITY QUANT | http://127.0.0.1:{PORT} | PAPER ONLY',flush=True); ThreadingHTTPServer((BIND,PORT),H).serve_forever()
+    threading.Thread(target=E.run,daemon=True).start(); threading.Thread(target=report,args=(E,PUBLIC),daemon=True).start(); print(f'AUDACITY QUANT | http://127.0.0.1:{PORT} | PAPER ONLY',flush=True); ThreadingHTTPServer((BIND,PORT),H).serve_forever()
