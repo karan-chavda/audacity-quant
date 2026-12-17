@@ -113,7 +113,7 @@ class UpstoxBroker:
     def configured(self): return bool(self.token)
     def call(self,path,params=None,label='market data'):
         if not self.configured(): raise RuntimeError('Upstox analytics token missing')
-        allowed=('/v2/market-quote/quotes','/v2/option/contract','/v2/option/chain')
+        allowed=('/v2/market-quote/quotes','/v2/option/contract','/v2/option/chain','/v2/instruments/search')
         if path not in allowed and not path.startswith('/v3/historical-candle/'): raise RuntimeError('Read-only route denied')
         time.sleep(max(0,1.1-(time.monotonic()-self.last_call))); self.last_call=time.monotonic()
         self.last_error=None
